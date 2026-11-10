@@ -1,0 +1,4 @@
+*.iso
+*.wim
+*.bak
+.DS_Store

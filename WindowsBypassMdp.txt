@@ -1,0 +1,132 @@
+Ce projet de micro-système (sur clé USB ou amorçable directement) se divise en plusieurs composants logiques. Pour répondre à ton besoin de légèreté, de rapidité et d'automatisation totale au démarrage, la meilleure approche consiste à utiliser un environnement minimal basé sur **Windows PE (WinPE)** ou un **Linux minimal (Alpine/BusyBox)**.
+
+Étant donné que tu souhaites manipuler le SAM/SYSTEM de Windows pour retirer le mot de passe et gérer des comptes Microsoft (MSA), **Windows PE** est le choix le plus pertinent car il donne un accès natif aux outils de gestion Windows et facilite les scripts PowerShell/Batch.
+
+Voici l'architecture détaillée et le fonctionnement du script principal pour réaliser ton cahier des charges.
+
+---
+
+### 1. Structure du Fonctionnement
+
+1. **Détection de touche (5 secondes au boot) :**
+* Au démarrage du micro-OS, un script d'initialisation (ex: `init.bat` ou script PowerShell) vérifie si la touche **`A`** est maintenue enfoncée pendant 5 secondes.
+* **Si OUI :** Lancement de l'interface de configuration graphique (pour restaurer une sauvegarde par exemple).
+* **Si NON :** Poursuite du processus en mode invisible (pas d'interface).
+
+
+2. **Vérification de la présence de Windows :**
+* Recherche de la partition système Windows (présence des dossiers `Windows\System32`).
+* **Si non trouvé :** Arrêt immédiat de la machine (`wpeutil shutdown` ou `shutdown /s /t 0`).
+
+
+3. **Vérification du type de compte (Local vs Microsoft) :**
+* Analyse des clés de registre du SAM ou des profils utilisateurs pour déterminer si le compte principal est lié à un compte Microsoft (MSA) ou s'il s'agit d'un compte local.
+* **Si connecté à Microsoft :** Arrêt immédiat de la machine (comme demandé).
+
+
+4. **Suppression du mot de passe et Backup :**
+* Si c'est un compte local ou éligible, le script réalise une **sauvegarde (backup)** des fichiers sensibles de la ruche SAM (`C:\Windows\System32\config\SAM`) vers un dossier sécurisé de la clé ou de secours.
+* Modification du fichier SAM pour **vider/supprimer le mot de passe** du compte cible.
+
+
+5. **Indication visuelle (LED Verr Maj) & Validation :**
+* Le script active la LED **Verr Maj (Caps Lock)** en faisant des clignotements pour indiquer que l'opération a réussi.
+* Le programme attend un appui sur la touche **`Entrée`**.
+* **Si Entrée est pressé :** Arrêt propre de la machine (`shutdown /s /t 0`) pour te permettre de redémarrer normalement sur Windows sans mot de passe.
+
+
+
+---
+
+### 2. Implémentation du Script Principal (Logique PowerShell / Batch)
+
+Voici un squelette de script représentant la logique à exécuter au démarrage dans l'environnement WinPE :
+
+```powershell
+# Script principal exécuté au boot (ex: boot.ps1)
+
+$TimeoutSeconds = 5
+$KeyPressed = $false
+
+# 1. Détection de la touche A pendant 5 secondes
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+    if ([Console]::KeyAvailable) {
+        $key = [Console]::ReadKey($true)
+        if ($key.Key -eq 'A') {
+            $KeyPressed = $true
+            break
+        }
+    }
+    Start-Sleep -Milliseconds 100
+}
+$sw.Stop()
+
+if ($KeyPressed) {
+    # Lancer l'interface de configuration (GUI de restauration / backup)
+    Start-Process powershell -ArgumentList "-File X:\config_gui.ps1" -Wait
+    exit
+}
+
+# 2. Vérification de la présence de Windows
+$WinDrive = $null
+foreach ($drive in 'C','D','E','F') {
+    if (Test-Path "$drive:\Windows\System32\config\SAM") {
+        $WinDrive = $drive
+        break
+    }
+}
+
+if (-null -eq $WinDrive) {
+    # Windows non trouvé -> Extinction
+    Stop-Computer -Force
+}
+
+# 3. Vérification compte Microsoft vs Local
+# (Logique de vérification du registre SAM / profils connectés en ligne)
+$IsMicrosoftAccount = $false 
+# Note : Détecter un compte MSA nécessite d'analyser les sous-clés dans SAM\Domains\Account\Users 
+# ou les informations ConnectedAccounts dans le registre. Si lié à MSA :
+if ($IsMicrosoftAccount) {
+    Stop-Computer -Force
+}
+
+# 4. Backup du fichier SAM et Suppression du MDP
+$SamPath = "$WinDrive:\Windows\System32\config\SAM"
+$BackupDir = "X:\Backup"
+if (!(Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir | Out-Null }
+
+# Backup
+Copy-Item $SamPath "$BackupDir\SAM.bak" -Force
+
+# Suppression du mot de passe (via modification binaire du SAM ou outil tiers intégré comme chntpw / équivalent PowerShell)
+# Exemple conceptuel : vider le champ du hash du mot de passe pour l'utilisateur principal
+# [Logique de modification de ruche SAM...]
+
+# 5. Indication visuelle (LED Verr Maj clignotante)
+$shell = New-Object -ComObject WScript.Shell
+for ($i = 0; $i -ge 0; $i++) {
+    $shell.SendKeys("{CAPSLOCK}")
+    Start-Sleep -Milliseconds 500
+    
+    # Vérifier si l'utilisateur appuie sur Entrée pour éteindre
+    if ([Console]::KeyAvailable) {
+        $key = [Console]::ReadKey($true)
+        if ($key.Key -eq 'Enter') {
+            # Eteindre pour reboot sur Windows
+            Stop-Computer -Force
+        }
+    }
+}
+
+```
+
+---
+
+### 3. Points techniques importants
+
+* **Environnement cible :** Pour que cela fonctionne de manière totalement autonome sans afficher le bureau Windows classique, la création d'une image **WinPE personnalisée** (via le kit ADK Windows) est idéale. Tu peux y intégrer ce script pour qu'il se lance automatiquement dès le chargement de `winpeshl.ini`.
+* **Gestion des comptes Microsoft :** Windows stocke les tokens des comptes Microsoft différemment des comptes locaux purs. Si un compte utilise le cloud Microsoft, la modification directe du SAM ne suffit pas toujours sans bloquer l'accès ou nécessiter une reconnexion internet. C'est pourquoi la condition d'arrêt immédiat si le compte est relié à Microsoft sécurise le processus.
+* **Interface de configuration (Touche A) :** Cette interface graphique légère (réalisée en PowerShell Windows Forms ou un petit exécutable compilé) permettra de parcourir les backups stockés sur la partition de la clé et de réinjecter le fichier `SAM.bak` d'origine si besoin.
+
+Souhaites-tu approfondir la création de l'image WinPE personnalisée ou détailler la logique précise de manipulation du registre SAM pour la suppression du mot de passe ?
